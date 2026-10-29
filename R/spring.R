@@ -72,13 +72,14 @@ addSpringToSeurat <- function(seuratObj, seed = 42) {
 #   (velocity carries over between DT steps). Larger DT = smaller moves.
 #   A DT step ends early once the mean force changes by less than stopTol
 #   (relative) over 20 iterations; stopTol = 0 runs every iteration.
+#   threads = 0 uses all cores (small layouts use fewer automatically).
 #---------------------------------------------------------------------------------------------------------
 runSpring <- function(seuratObj, DT = c(5, 10, 25, 50, 100, 200, 400, 800), iterations = 100,
-                      stopTol = 0.01, verbose = TRUE) {
+                      stopTol = 0.01, threads = 0, verbose = TRUE) {
   red = seuratObj[['spring']]
   e = summary(red@misc$edges)
   r = springLayout(Embeddings(red), e$i - 1L, e$j - 1L, e$x,
-                   rep(as.numeric(DT), each = iterations), stopTol, verbose)
+                   rep(as.numeric(DT), each = iterations), stopTol, threads, verbose)
   run = sprintf('%i x DT %s, ran %i', iterations, paste(DT, collapse = ','), r$iterations)
   dimnames(r$pts) = dimnames(Embeddings(red))
 
