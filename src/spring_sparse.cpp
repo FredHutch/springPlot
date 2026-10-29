@@ -126,8 +126,9 @@ static double forces(int n, const double *px, const double *py,
 //           a run of equal values is one stage of the cooling schedule
 //   threads : threads for the repulsion; 0 = all cores
 //   stopTol : early stop. Every STAGE_CHECK iterations within a stage, if
-//           mean force changed by less than stopTol (relative), skip the
-//           rest of the stage. 0 = run every iteration.
+//           mean force changed by less than stopTol (relative) and no point
+//           hit the speed limit, skip the rest of the stage. 0 = run every
+//           iteration.
 //
 //   returns list(pts = new positions, force = mean force of last iteration,
 //                iterations = iterations actually run)
@@ -162,20 +163,26 @@ List springLayout(NumericMatrix pts, IntegerVector ei, IntegerVector ej,
     if (it > 0 && dt[it] != dt[it - 1]) stageStart = it;
     tf = forces(n, px, py, ei.begin(), ej.begin(), ew.begin(), nEdges, ax.data(), ay.data(), nThreads, work.data());
     ran++;
+    bool clamped = false;
     for (int i = 0; i < n; i++) {
-      vx[i] = std::max(-MAX_V, std::min(MAX_V, vx[i] + ax[i] / dt[it]));
-      vy[i] = std::max(-MAX_V, std::min(MAX_V, vy[i] + ay[i] / dt[it]));
+      double nvx = vx[i] + ax[i] / dt[it];
+      double nvy = vy[i] + ay[i] / dt[it];
+      if (std::fabs(nvx) > MAX_V || std::fabs(nvy) > MAX_V) clamped = true;
+      vx[i] = std::max(-MAX_V, std::min(MAX_V, nvx));
+      vy[i] = std::max(-MAX_V, std::min(MAX_V, nvy));
       px[i] += vx[i];
       py[i] += vy[i];
       vx[i] *= DAMPING;
       vy[i] *= DAMPING;
     }
     //
-    // early stop: force has levelled off in this stage, jump to the next one
+    // early stop: force has levelled off in this stage, jump to the next one.
+    // Not while any point is at the speed limit: then a flat force means the
+    // layout is thrashing, not settled.
     //
     int k = it - stageStart;
     if (k % STAGE_CHECK == 0) {
-      if (k > 0 && std::fabs(refForce - tf) < stopTol * refForce) {
+      if (k > 0 && !clamped && std::fabs(refForce - tf) < stopTol * refForce) {
         int next = it + 1;
         while (next < nIter && dt[next] == dt[it]) next++;
         if (verbose) Rprintf("iter %5d  dt = %8.2f  mean force = %.6f  (stage levelled off)\n", it + 1, dt[it], tf);
