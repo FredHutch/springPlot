@@ -91,6 +91,7 @@ runSpring <- function(seuratObj, DT = c(5, 10, 25, 50, 100, 200, 400, 800), iter
                    rep(rep(as.numeric(DT), each = iterations), cycles), stopTol, threads, verbose)
   run = sprintf('%i cycle(s) of %i x DT %s, ran %i', cycles, iterations, paste(DT, collapse = ','), r$iterations)
   dimnames(r$pts) = dimnames(Embeddings(red))
+  r$pts = sweep(r$pts, 2, colMeans(r$pts))   # the speed limit lets the whole layout drift; recentre on 0,0
 
   seuratObj[['spring']] = CreateDimReducObject(
     embeddings = r$pts,
