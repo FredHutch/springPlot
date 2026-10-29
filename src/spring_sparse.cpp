@@ -11,6 +11,10 @@
 //  Each iteration: v += a / dt, clamp |v| per axis, p += v, v *= DAMPING.
 //  Larger dt = smaller steps, so an increasing dt sequence cools the layout.
 //
+//  The all-pairs repulsion is split across threads (std::thread); each thread
+//  sums into its own buffer and the buffers are added in a fixed order, so a
+//  given thread count always gives the same result.
+//
 //  Mark Enstrom
 //
 
@@ -18,6 +22,7 @@
 #include <vector>
 #include <cmath>
 #include <algorithm>
+#include <thread>
 using namespace Rcpp;
 
 static const double FORCE_E = 125.0;
@@ -29,28 +34,13 @@ static const double DAMPING = 0.7;
 static const int    STAGE_CHECK = 20;
 
 //-----------------------------------------------------------------
-// accumulate forces into ax, ay; return mean |ax| + |ay|
+// repulsion and far pull for rows first, first + stride, ...
+// against all later points; adds into ax, ay
 //-----------------------------------------------------------------
-static double forces(int n, const double *px, const double *py,
-                     const int *ei, const int *ej, const double *ew, int nEdges,
-                     double *ax, double *ay)
+static void repulsionRows(int n, const double *px, const double *py,
+                          int first, int stride, double *ax, double *ay)
 {
-  std::fill(ax, ax + n, 0.0);
-  std::fill(ay, ay + n, 0.0);
-  //
-  // springs, only along graph edges
-  //
-  for (int e = 0; e < nEdges; e++) {
-    int i = ei[e], j = ej[e];
-    double fx = ew[e] * (px[j] - px[i]);
-    double fy = ew[e] * (py[j] - py[i]);
-    ax[i] += fx; ay[i] += fy;
-    ax[j] -= fx; ay[j] -= fy;
-  }
-  //
-  // repulsion and far pull, all pairs
-  //
-  for (int i = 0; i < n; i++) {
+  for (int i = first; i < n; i += stride) {
     double xi = px[i], yi = py[i];
     double axi = 0.0, ayi = 0.0;
     for (int j = i + 1; j < n; j++) {
@@ -74,6 +64,52 @@ static double forces(int n, const double *px, const double *py,
     }
     ax[i] += axi; ay[i] += ayi;
   }
+}
+
+//-----------------------------------------------------------------
+// accumulate forces into ax, ay; return mean |ax| + |ay|
+//
+//   work : 2 * n * nThreads doubles of scratch space when nThreads > 1
+//-----------------------------------------------------------------
+static double forces(int n, const double *px, const double *py,
+                     const int *ei, const int *ej, const double *ew, int nEdges,
+                     double *ax, double *ay, int nThreads, double *work)
+{
+  std::fill(ax, ax + n, 0.0);
+  std::fill(ay, ay + n, 0.0);
+  //
+  // springs, only along graph edges
+  //
+  for (int e = 0; e < nEdges; e++) {
+    int i = ei[e], j = ej[e];
+    double fx = ew[e] * (px[j] - px[i]);
+    double fy = ew[e] * (py[j] - py[i]);
+    ax[i] += fx; ay[i] += fy;
+    ax[j] -= fx; ay[j] -= fy;
+  }
+  //
+  // repulsion and far pull, all pairs. Rows are interleaved across
+  // threads so each gets a similar share of the triangle.
+  //
+  if (nThreads <= 1) {
+    repulsionRows(n, px, py, 0, 1, ax, ay);
+  } else {
+    std::vector<std::thread> pool;
+    for (int t = 0; t < nThreads; t++) {
+      pool.emplace_back([=] {
+        double *tx = work + 2 * (size_t)n * t;
+        double *ty = tx + n;
+        std::fill(tx, tx + 2 * (size_t)n, 0.0);
+        repulsionRows(n, px, py, t, nThreads, tx, ty);
+      });
+    }
+    for (auto &th : pool) th.join();
+    for (int t = 0; t < nThreads; t++) {
+      const double *tx = work + 2 * (size_t)n * t;
+      const double *ty = tx + n;
+      for (int i = 0; i < n; i++) { ax[i] += tx[i]; ay[i] += ty[i]; }
+    }
+  }
 
   double total = 0.0;
   for (int i = 0; i < n; i++) total += std::fabs(ax[i]) + std::fabs(ay[i]);
@@ -88,6 +124,7 @@ static double forces(int n, const double *px, const double *py,
 //   ew    : edge spring strengths
 //   dt    : one delta-time per iteration (length = iteration count);
 //           a run of equal values is one stage of the cooling schedule
+//   threads : threads for the repulsion; 0 = all cores
 //   stopTol : early stop. Every STAGE_CHECK iterations within a stage, if
 //           mean force changed by less than stopTol (relative), skip the
 //           rest of the stage. 0 = run every iteration.
@@ -98,7 +135,7 @@ static double forces(int n, const double *px, const double *py,
 // [[Rcpp::export]]
 List springLayout(NumericMatrix pts, IntegerVector ei, IntegerVector ej,
                   NumericVector ew, NumericVector dt, double stopTol = 0.01,
-                  bool verbose = true)
+                  int threads = 0, bool verbose = true)
 {
   int n = pts.nrow();
   int nEdges = ei.size();
@@ -112,6 +149,10 @@ List springLayout(NumericMatrix pts, IntegerVector ei, IntegerVector ej,
   double *px = &out[0];
   double *py = &out[n];
   std::vector<double> vx(n, 0.0), vy(n, 0.0), ax(n), ay(n);
+  int nThreads = threads > 0 ? threads : (int)std::max(1u, std::thread::hardware_concurrency());
+  nThreads = std::min(nThreads, std::max(1, n / 500));   // small layouts: threads not worth it
+  std::vector<double> work(nThreads > 1 ? 2 * (size_t)n * nThreads : 0);
+  if (verbose) Rprintf("spring layout: %d points, %d edges, %d thread%s\n", n, nEdges, nThreads, nThreads > 1 ? "s" : "");
   double tf = 0.0;
   double refForce = 0.0;
   int nIter = dt.size(), stageStart = 0, ran = 0;
@@ -119,7 +160,7 @@ List springLayout(NumericMatrix pts, IntegerVector ei, IntegerVector ej,
   for (int it = 0; it < nIter; it++) {
     if (it % 10 == 0) checkUserInterrupt();
     if (it > 0 && dt[it] != dt[it - 1]) stageStart = it;
-    tf = forces(n, px, py, ei.begin(), ej.begin(), ew.begin(), nEdges, ax.data(), ay.data());
+    tf = forces(n, px, py, ei.begin(), ej.begin(), ew.begin(), nEdges, ax.data(), ay.data(), nThreads, work.data());
     ran++;
     for (int i = 0; i < n; i++) {
       vx[i] = std::max(-MAX_V, std::min(MAX_V, vx[i] + ax[i] / dt[it]));
