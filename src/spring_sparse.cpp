@@ -7,6 +7,7 @@
 //    spring   : w_ij * (pj - pi)              only along SNN edges (sparse)
 //    repulsion: FORCE_E / d^2, pushing apart   all pairs, d clamped to >= MIN_D
 //    far pull : FAR_K * (d - FAR_D), pulling   all pairs with d > FAR_D
+//    template : pull_i * scale * (target_i - pi)   optional, each point toward its own target
 //
 //  Each iteration: v += a / dt, clamp |v| per axis, p += v, v *= DAMPING.
 //  Larger dt = smaller steps, so an increasing dt sequence cools the layout.
@@ -125,6 +126,10 @@ static double forces(int n, const double *px, const double *py,
 //   dt    : one delta-time per iteration (length = iteration count);
 //           a run of equal values is one stage of the cooling schedule
 //   threads : threads for the repulsion; 0 = all cores
+//   target : optional n x 2 target position for each point
+//   pull   : optional strength of each point's pull toward its target (0 = none)
+//   pullScale : optional multiplier on pull for each iteration (same length as dt),
+//           e.g. fading to 0 so the final layout is set by the graph alone
 //   stopTol : early stop. Every STAGE_CHECK iterations within a stage, if
 //           mean force changed by less than stopTol (relative) and no point
 //           hit the speed limit, skip the rest of the stage. 0 = run every
@@ -136,7 +141,10 @@ static double forces(int n, const double *px, const double *py,
 // [[Rcpp::export]]
 List springLayout(NumericMatrix pts, IntegerVector ei, IntegerVector ej,
                   NumericVector ew, NumericVector dt, double stopTol = 0.01,
-                  int threads = 0, bool verbose = true)
+                  int threads = 0, bool verbose = true,
+                  Nullable<NumericMatrix> target = R_NilValue,
+                  Nullable<NumericVector> pull = R_NilValue,
+                  Nullable<NumericVector> pullScale = R_NilValue)
 {
   int n = pts.nrow();
   int nEdges = ei.size();
@@ -144,6 +152,20 @@ List springLayout(NumericMatrix pts, IntegerVector ei, IntegerVector ej,
   if (ej.size() != nEdges || ew.size() != nEdges) stop("ei, ej, ew must be the same length");
   for (int e = 0; e < nEdges; e++) {
     if (ei[e] < 0 || ei[e] >= n || ej[e] < 0 || ej[e] >= n) stop("edge index out of range");
+  }
+
+  bool hasPull = target.isNotNull() && pull.isNotNull();
+  NumericMatrix tgt(hasPull ? n : 0, 2);
+  NumericVector pk(hasPull ? n : 0);
+  NumericVector ps(dt.size(), 1.0);
+  if (hasPull) {
+    tgt = NumericMatrix(target);
+    pk  = NumericVector(pull);
+    if (tgt.nrow() != n || tgt.ncol() != 2 || pk.size() != n) stop("target must be n x 2 and pull length n");
+    if (pullScale.isNotNull()) {
+      ps = NumericVector(pullScale);
+      if (ps.size() != dt.size()) stop("pullScale must be the same length as dt");
+    }
   }
 
   NumericMatrix out = clone(pts);
@@ -162,6 +184,13 @@ List springLayout(NumericMatrix pts, IntegerVector ei, IntegerVector ej,
     if (it % 10 == 0) checkUserInterrupt();
     if (it > 0 && dt[it] != dt[it - 1]) stageStart = it;
     tf = forces(n, px, py, ei.begin(), ej.begin(), ew.begin(), nEdges, ax.data(), ay.data(), nThreads, work.data());
+    if (hasPull && ps[it] > 0.0) {
+      for (int i = 0; i < n; i++) {
+        double k = pk[i] * ps[it];
+        ax[i] += k * (tgt(i, 0) - px[i]);
+        ay[i] += k * (tgt(i, 1) - py[i]);
+      }
+    }
     ran++;
     bool clamped = false;
     for (int i = 0; i < n; i++) {
