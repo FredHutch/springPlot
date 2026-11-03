@@ -10,7 +10,12 @@
 #      at their type's position in cd34Template and are pulled toward it while the
 #      pull fades out, then the layout is rotated to best match the template, so
 #      different CD34+ datasets come out in the same arrangement.
-#  runSpring(obj) continues either layout.
+#  springPlotRef(obj, ref) : place a dataset in a reference layout (e.g. BM5 from
+#      springReference). Each cell is pulled toward the reference position of its
+#      most similar reference cells, by how well it maps, while the pull fades to
+#      a small hold; poorly mapped cells (e.g. AML blasts) are left to their own graph.
+#      Stored in reference units, so every dataset shares the reference axes.
+#  runSpring(obj) continues any of these layouts.
 #
 #  Mark Enstrom
 #
@@ -173,17 +178,91 @@ alignToTemplate <- function(pts, type, minCells = 10) {
 }
 
 #---------------------------------------------------------------------------------------------------------
+# springMapToReference
+#
+#   project query cells into the reference PCA (Seurat anchors, which also remove
+#   batch differences) and give each cell the distance-weighted mean spring position
+#   of its k nearest reference cells, in reference units.
+#   rho : mean distance to those k cells / the reference's own typical value
+#         (about 1.2 for a normal CD34+ query, 2-5 for cells the reference lacks)
+#   conf: mapping confidence from rho, 1 up to rho = 1.5 then falling as rho^-4
+#   reserved: where cells the reference lacks are sent (reference units). By default
+#         the point on a ring 1.15 reference radii from the reference centre that is
+#         farthest from any reference cell; or give c(x, y) in reference radii
+#         from that centre.
+#---------------------------------------------------------------------------------------------------------
+springMapToReference <- function(query, ref, dims = 1:30, k = 15, reserved = NULL) {
+  if (!'spring' %in% Reductions(ref)) stop("springMapToReference: reference has no 'spring' layout, see springReference")
+  query@tools$TransferData = NULL   # stale Azimuth weights break IntegrateEmbeddings
+  anchors = FindTransferAnchors(reference = ref, query = query, reference.reduction = 'pca',
+                                dims = dims, verbose = FALSE)
+  query = IntegrateEmbeddings(anchors, reference = ref, query = query,
+                              new.reduction.name = 'ref.pca', verbose = FALSE)
+  refPca = Embeddings(ref, 'pca')[, dims]
+  nq = RANN::nn2(refPca, Embeddings(query, 'ref.pca')[, dims], k = k)
+  nr = RANN::nn2(refPca, k = k + 1)
+  rho = rowMeans(nq$nn.dists) / median(rowMeans(nr$nn.dists[, -1]))
+  s = apply(nq$nn.dists, 1, median)
+  w = exp(-nq$nn.dists^2 / (2 * pmax(s, 1e-12)^2))
+  w = w / rowSums(w)
+  rs = Embeddings(ref, 'spring')
+  pos = cbind(rowSums(w * matrix(rs[nq$nn.idx, 1], ncol = k)),
+              rowSums(w * matrix(rs[nq$nn.idx, 2], ncol = k)))
+  dimnames(pos) = list(colnames(query), c('SPRING_1', 'SPRING_2'))
+  Rref = springRadius(ncol(ref))
+  centre = colMeans(rs)
+  if (is.null(reserved)) {
+    th = seq(0, 2 * pi, length.out = 73)[-73]
+    ring = sweep(1.15 * Rref * cbind(cos(th), sin(th)), 2, centre, '+')
+    reserved = ring[which.max(RANN::nn2(rs, ring, k = 1)$nn.dists), ]
+  } else {
+    reserved = centre + reserved * Rref
+  }
+  list(pos = pos, rho = rho, conf = pmin(1, (1.5 / rho)^4), nRef = ncol(ref), reserved = reserved)
+}
+
+# rotate (or reflect) and shift pts to best match per-cell targets, weighted; not scaled
+alignToTargets <- function(pts, target, weight) {
+  w = weight / sum(weight)
+  mx = colSums(pts * w)
+  my = colSums(target * w)
+  s = svd(t(sweep(pts, 2, mx)) %*% (sweep(target, 2, my) * w))
+  out = sweep(sweep(pts, 2, mx) %*% (s$u %*% t(s$v)), 2, my, '+')
+  dimnames(out) = dimnames(pts)
+  out
+}
+
+#---------------------------------------------------------------------------------------------------------
 # addSpringToSeurat
 #
 #   add the 'spring' reduction with starting positions and the sparse spring matrix.
 #   labels: optional cell type column (e.g. 'predicted.celltype.l2') to use the
 #   template layout; its '.score' column, if present, scales each cell's pull.
 #   smooth: see cd34TemplateStart.
+#   map: optional springMapToReference result to start and pull cells at their
+#   reference positions instead. Each cell is pulled to its reference position by
+#   conf and to the reserved region by unmappedPull x (1 - conf), combined into one
+#   pull toward the weighted mean. The simulation runs at this dataset's own scale
+#   (springRadius) and misc$scale converts to and from reference units.
 #---------------------------------------------------------------------------------------------------------
-addSpringToSeurat <- function(seuratObj, seed = 42, labels = NULL, smooth = 0) {
+addSpringToSeurat <- function(seuratObj, seed = 42, labels = NULL, smooth = 0, map = NULL, unmappedPull = 0.5) {
   edges = springEdges(seuratObj)
   misc = list(edges = edges, history = list('create'))
-  if (is.null(labels)) {
+  if (!is.null(map)) {
+    n = ncol(seuratObj)
+    sc = springRadius(n) / springRadius(map$nRef)
+    k1 = map$conf
+    k2 = unmappedPull * (1 - map$conf)
+    target = (k1 * map$pos + k2 * matrix(map$reserved, n, 2, byrow = TRUE)) / pmax(k1 + k2, 1e-12)
+    dimnames(target) = dimnames(map$pos)
+    set.seed(seed)
+    th = runif(n, 0, 2 * pi)
+    rr = 0.02 * springRadius(n) * sqrt(runif(n))
+    start = target + cbind(rr * cos(th), rr * sin(th)) / sc
+    W = edges + t(edges)
+    misc = c(misc, list(target = target * sc, weight = (k1 + k2) * median(rowSums(W)), scale = sc))
+    misc$history = list('create from reference')
+  } else if (is.null(labels)) {
     start = springStart(seuratObj, seed)
   } else {
     tm = cd34TemplateStart(seuratObj, labels, edges, seed, smooth)
@@ -217,39 +296,52 @@ addSpringToSeurat <- function(seuratObj, seed = 42, labels = NULL, smooth = 0) {
 #   cycle (over the first half if cycles = 1) and stays there. pullEnd = 0 leaves
 #   the final layout to the graph alone; a little keeps the template shape.
 #   Every template run ends rotated to the template.
+#   Reference layouts (springPlotRef) work the same way, except that later runs keep
+#   the final pull (misc$hold) so the layout stays in the reference frame, and the
+#   result is rotated to the reference positions and stored in reference units.
 #---------------------------------------------------------------------------------------------------------
 runSpring <- function(seuratObj, DT = c(5, 10, 25, 50, 100, 200, 400, 800), iterations = 100,
                       cycles = 2, stopTol = 0.01, threads = 0, verbose = TRUE, pull = 0.5, pullEnd = 0) {
   red = seuratObj[['spring']]
-  e = summary(red@misc$edges)
+  misc = red@misc
+  e = summary(misc$edges)
   dt = rep(rep(as.numeric(DT), each = iterations), cycles)
   run = sprintf('%i cycle(s) of %i x DT %s', cycles, iterations, paste(DT, collapse = ','))
-  template = !is.null(red@misc$target)
-  if (template && pull > 0 && length(red@misc$history) == 1) {
+  template = !is.null(misc$target)
+  reference = !is.null(misc$scale)
+  sc = if (reference) misc$scale else 1
+  pts = Embeddings(red) * sc
+  if (template && pull > 0 && length(misc$history) == 1) {
     fadeLen = if (cycles > 1) length(dt) / cycles else length(dt) %/% 2
     fade = c(seq(1, pullEnd, length.out = fadeLen), rep(pullEnd, length(dt) - fadeLen))
-    r = springLayout(Embeddings(red), e$i - 1L, e$j - 1L, e$x, dt, stopTol, threads, verbose,
-                     red@misc$target, pull * red@misc$weight, fade)
-    run = sprintf('%s, template pull %g to %g', run, pull, pull * pullEnd)
+    r = springLayout(pts, e$i - 1L, e$j - 1L, e$x, dt, stopTol, threads, verbose,
+                     misc$target, pull * misc$weight, fade)
+    run = sprintf('%s, %s pull %g to %g', run, if (reference) 'reference' else 'template', pull, pull * pullEnd)
+    if (reference) misc$hold = pull * pullEnd
+  } else if (reference && !is.null(misc$hold) && misc$hold > 0) {
+    r = springLayout(pts, e$i - 1L, e$j - 1L, e$x, dt, stopTol, threads, verbose,
+                     misc$target, misc$hold * misc$weight)
+    run = sprintf('%s, reference pull %g', run, misc$hold)
   } else {
-    r = springLayout(Embeddings(red), e$i - 1L, e$j - 1L, e$x, dt, stopTol, threads, verbose)
+    r = springLayout(pts, e$i - 1L, e$j - 1L, e$x, dt, stopTol, threads, verbose)
   }
   run = sprintf('%s, ran %i', run, r$iterations)
   dimnames(r$pts) = dimnames(Embeddings(red))
-  if (template) {
-    r$pts = alignToTemplate(r$pts, red@misc$type)
+  if (reference) {
+    r$pts = alignToTargets(r$pts, misc$target, misc$weight + 1e-6) / sc
+  } else if (template) {
+    r$pts = alignToTemplate(r$pts, misc$type)
   } else {
     r$pts = sweep(r$pts, 2, colMeans(r$pts))   # the speed limit lets the whole layout drift; recentre on 0,0
   }
 
+  misc$history = c(misc$history, sprintf('%s, force %.4f', run, r$force))
   seuratObj[['spring']] = CreateDimReducObject(
     embeddings = r$pts,
     assay = DefaultAssay(red),
     global = TRUE,
     key = 'SPRING_',
-    misc = c(list(edges = red@misc$edges,
-                  history = c(red@misc$history, sprintf('%s, force %.4f', run, r$force))),
-             red@misc[c('target', 'weight', 'type')][template])
+    misc = misc
   )
   seuratObj
 }
@@ -279,6 +371,44 @@ springPlotCD34 <- function(seuratObj, labels = 'predicted.celltype.l2', smooth =
     stop("springPlotCD34: no '", labels, "' column; map the dataset with Azimuth (bonemarrowref) first")
   }
   runSpring(addSpringToSeurat(seuratObj, seed, labels, smooth), pull = pull, pullEnd = pullEnd, ...)
+}
+
+#---------------------------------------------------------------------------------------------------------
+# springReference
+#
+#   build a reference landscape once, e.g.
+#     bm5 = springReference(readRDS('map_pycite_bm5_V5.RDS')); saveRDS(bm5, 'bm5_spring_ref.RDS')
+#   Uses the CD34 template layout (... goes to springPlotCD34). Mapping needs the
+#   reference's 'pca' reduction with feature loadings and its normalized data.
+#---------------------------------------------------------------------------------------------------------
+springReference <- function(refObj, ...) {
+  if (!'pca' %in% Reductions(refObj) || length(Loadings(refObj, 'pca')) == 0) {
+    stop("springReference: needs a 'pca' reduction with feature loadings (RunPCA)")
+  }
+  springPlotCD34(refObj, ...)
+}
+
+#---------------------------------------------------------------------------------------------------------
+# springPlotRef
+#
+#   lay out a dataset in the reference landscape (see springMapToReference).
+#   Cells start at their reference positions and are pulled there by mapping
+#   confidence; the pull fades from pull to pull x pullEnd over the first cycle and
+#   then holds. Tested on CD34+ data: pullEnd 0.03 keeps about 95% of the neighbour
+#   accuracy of the dataset's own springPlot while staying in the reference frame;
+#   0 lets the layout drift as far as a free one.
+#   Adds meta.data 'spring.ref.conf' (mapping confidence, 0-1): low values are cells
+#   the reference does not contain. Those are pulled (unmappedPull, relative to
+#   pull) toward a reserved region outside the reference layout, so they can't
+#   settle where a normal lineage sits; see springMapToReference for 'reserved'.
+#   ... is passed to runSpring (DT, iterations, cycles, threads, ...)
+#---------------------------------------------------------------------------------------------------------
+springPlotRef <- function(seuratObj, ref, pull = 1, pullEnd = 0.03, unmappedPull = 0.5, reserved = NULL,
+                          dims = 1:30, k = 15, seed = 42, ...) {
+  map = springMapToReference(seuratObj, ref, dims, k, reserved)
+  seuratObj$spring.ref.conf = map$conf
+  runSpring(addSpringToSeurat(seuratObj, seed, map = map, unmappedPull = unmappedPull),
+            pull = pull, pullEnd = pullEnd, ...)
 }
 
 #---------------------------------------------------------------------------------------------------------
