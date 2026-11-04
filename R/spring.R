@@ -16,6 +16,9 @@
 #      a small hold; poorly mapped cells (e.g. AML blasts) are left to their own graph.
 #      Stored in reference units, so every dataset shares the reference axes.
 #  runSpring(obj) continues any of these layouts.
+#  springStages(ref), springAssignStages(obj, ref), springStageTable(list(...)) :
+#      maturation stages (LT_HSC, trunk stages, branch stages) on the reference and
+#      counts of cells per stage for datasets mapped to it.
 #
 #  Mark Enstrom
 #
@@ -183,6 +186,7 @@ alignToTemplate <- function(pts, type, minCells = 10) {
 #   project query cells into the reference PCA (Seurat anchors, which also remove
 #   batch differences) and give each cell the distance-weighted mean spring position
 #   of its k nearest reference cells, in reference units.
+#   idx, w: the k reference neighbours of each query cell and their weights
 #   rho : mean distance to those k cells / the reference's own typical value
 #         (about 1.2 for a normal CD34+ query, 2-5 for cells the reference lacks)
 #   conf: mapping confidence from rho, 1 up to rho = 1.5 then falling as rho^-4
@@ -206,6 +210,7 @@ springMapToReference <- function(query, ref, dims = 1:30, k = 15, reserved = NUL
   w = exp(-nq$nn.dists^2 / (2 * pmax(s, 1e-12)^2))
   w = w / rowSums(w)
   rs = Embeddings(ref, 'spring')
+  idx = nq$nn.idx
   pos = cbind(rowSums(w * matrix(rs[nq$nn.idx, 1], ncol = k)),
               rowSums(w * matrix(rs[nq$nn.idx, 2], ncol = k)))
   dimnames(pos) = list(colnames(query), c('SPRING_1', 'SPRING_2'))
@@ -218,7 +223,8 @@ springMapToReference <- function(query, ref, dims = 1:30, k = 15, reserved = NUL
   } else {
     reserved = centre + reserved * Rref
   }
-  list(pos = pos, rho = rho, conf = pmin(1, (1.5 / rho)^4), nRef = ncol(ref), reserved = reserved)
+  list(pos = pos, rho = rho, conf = pmin(1, (1.5 / rho)^4), nRef = ncol(ref), reserved = reserved,
+       idx = idx, w = w)
 }
 
 # rotate (or reflect) and shift pts to best match per-cell targets, weighted; not scaled
@@ -404,11 +410,198 @@ springReference <- function(refObj, ...) {
 #   ... is passed to runSpring (DT, iterations, cycles, threads, ...)
 #---------------------------------------------------------------------------------------------------------
 springPlotRef <- function(seuratObj, ref, pull = 1, pullEnd = 0.03, unmappedPull = 0.5, reserved = NULL,
-                          dims = 1:30, k = 15, seed = 42, ...) {
-  map = springMapToReference(seuratObj, ref, dims, k, reserved)
+                          dims = 1:30, k = 15, seed = 42, map = NULL, ...) {
+  if (is.null(map)) map = springMapToReference(seuratObj, ref, dims, k, reserved)
   seuratObj$spring.ref.conf = map$conf
   runSpring(addSpringToSeurat(seuratObj, seed, map = map, unmappedPull = unmappedPull),
             pull = pull, pullEnd = pullEnd, ...)
+}
+
+#---------------------------------------------------------------------------------------------------------
+# Maturation stages on a reference (e.g. BM5), and stage counts for mapped datasets
+#
+#   springStages(ref)            : pseudotime, fates, branches and stages for the reference cells
+#   springAssignStages(obj, ref) : give each query cell the stage of its nearest reference cells
+#   springStageTable(list(...))  : cells and fractions per stage for several datasets
+#
+#   pseudotime: graph distance from the root (top 5% rootScore among 'HSC') along the
+#     spring graph, edge length = distance in a PCA without cell-cycle genes (cycling
+#     cells otherwise look far away and the B lineage comes out backwards); 99th pct = 1
+#   fates: chance that a random walk on the spring graph reaches each lineage's end
+#     cells (its latest 15% by pseudotime) first
+#   branch: a fate of 0.5 or more (more likely than not to end there), otherwise trunk
+#   priming (trunk cells): fates relative to their mean in HSC, renormalised; a
+#     relative fate of 0.3 or more (0.17 = unbiased, 6 fates) names the primed lineage
+#   trunk stages: pseudotime cut where groups of markers switch (springTrunkMarkers);
+#     branch stages: 0.1-wide pseudotime bins along each branch, merged up to 20 cells
+#---------------------------------------------------------------------------------------------------------
+springLineages = list(Erythroid = c('Early Eryth', 'Late Eryth'), Megakaryocyte = 'Prog Mk', BaEoMa = 'BaEoMa',
+                      Myeloid = c('GMP', 'CD14 Mono', 'CD16 Mono', 'Macrophage'), pDC = c('pre-pDC', 'pDC'),
+                      B = c('pro B', 'pre B', 'transitional B'))
+
+# each trunk stage ends at the median pseudotime where its markers switch
+# (gene or 'adt:protein', and the direction of change); the last stage has no end
+springTrunkMarkers = list(
+  LT_HSC             = c(CDK6 = 'up'),                                      # leaves quiescence
+  very_early_trunk_1 = c(HLF = 'down', 'adt:CD90' = 'down', MLLT3 = 'down'),
+  very_early_trunk_2 = c(AVP = 'down', CRHBP = 'down', 'adt:CD38' = 'up', 'adt:CD71' = 'up', 'adt:CD117' = 'up'),
+  early_trunk_1      = c('adt:CD45RA' = 'up'),
+  early_trunk_2      = c(DNTT = 'up', MKI67 = 'up'),                        # lymphoid priming, cycling
+  late_trunk         = character(0))
+
+# random-walk absorption on graph W: values at pinned cells fixed, harmonic elsewhere
+harmonicFill <- function(W, pinned, values) {
+  u = !pinned
+  values[u, ] = as.matrix(solve(Diagonal(x = rowSums(W[u, , drop = FALSE])) - W[u, u],
+                                W[u, pinned] %*% values[pinned, , drop = FALSE]))
+  values
+}
+
+# pseudotime where the running mean of v (cells in pseudotime order) first crosses its
+# midpoint and stays across for `hold` cells
+switchPoint <- function(v, pt, dir, win = 201, hold = 150) {
+  o = order(pt)
+  m = stats::filter(as.numeric(v[o]), rep(1 / win, win), sides = 2)
+  ok = which(!is.na(m))
+  m = m[ok]
+  mid = (quantile(m, 0.05) + quantile(m, 0.95)) / 2
+  side = as.numeric(if (dir == 'down') m < mid else m > mid)
+  k = which(stats::filter(side, rep(1, hold), sides = 1) == hold)[1] - hold + 1
+  if (is.na(k)) NA else pt[o][ok[k]]
+}
+
+springStages <- function(ref, labels = 'predicted.celltype.l2', rootScore = 'Stem.Score', lineages = springLineages,
+                         trunkMarkers = springTrunkMarkers, dims = 30) {
+  lab = as.character(ref[[labels, drop = TRUE]])
+  n = ncol(ref)
+  e = ref[['spring']]@misc$edges
+  W = e + t(e)
+  #
+  # cycle-free PCA on the variable features
+  #
+  if (!all(c('S.Score', 'G2M.Score') %in% colnames(ref@meta.data))) {
+    ref = CellCycleScoring(ref, s.features = cc.genes.updated.2019$s.genes,
+                           g2m.features = cc.genes.updated.2019$g2m.genes)
+  }
+  X = LayerData(ref, 'data')
+  vf = VariableFeatures(ref)
+  ccs = ref$S.Score + ref$G2M.Score
+  r = apply(as.matrix(X[vf, ]), 1, function(v) suppressWarnings(cor(v, ccs)))
+  keep = setdiff(vf, c(unlist(cc.genes.updated.2019), names(which(abs(r) > 0.3))))
+  sdata = ScaleData(ref, features = keep, verbose = FALSE)
+  pc = irlba::prcomp_irlba(t(LayerData(sdata, 'scale.data')[keep, ]), n = dims, center = FALSE)$x
+  #
+  # pseudotime
+  #
+  es = summary(e)
+  g = igraph::graph_from_data_frame(data.frame(es$i, es$j, weight = sqrt(rowSums((pc[es$i, ] - pc[es$j, ])^2))),
+                                    directed = FALSE, vertices = data.frame(1:n))
+  hsc = which(lab == 'HSC')
+  sc = ref[[rootScore, drop = TRUE]]
+  root = hsc[sc[hsc] >= quantile(sc[hsc], 0.95)]
+  pt = colMeans(igraph::distances(g, v = root, to = igraph::V(g), weights = igraph::E(g)$weight))
+  pt = unname(pmin(pt / quantile(pt, 0.99), 1))
+  #
+  # fates, branch, priming
+  #
+  term = rep(NA_character_, n)
+  for (L in names(lineages)) {
+    i = which(lab %in% lineages[[L]])
+    if (length(i) == 0) next
+    term[i[order(-pt[i])][1:max(8, ceiling(0.15 * length(i)))]] = L
+  }
+  fate = harmonicFill(W, !is.na(term), sapply(names(lineages), function(L) as.numeric(term %in% L)))
+  maxF = apply(fate, 1, max)
+  branch = ifelse(maxF >= 0.5, colnames(fate)[max.col(fate)], 'Trunk')
+  base = colMeans(fate[hsc, , drop = FALSE])
+  rel = sweep(fate, 2, base, '/')
+  rel = rel / rowSums(rel)
+  priming = ifelse(branch != 'Trunk', NA,
+                   ifelse(apply(rel, 1, max) >= 0.3, colnames(rel)[max.col(rel)], 'none'))
+  #
+  # trunk stages from marker switch points
+  #
+  tr = branch == 'Trunk'
+  A = if ('adt' %in% Assays(ref)) LayerData(ref[['adt']], 'data') else NULL
+  ends = sapply(head(trunkMarkers, -1), function(mk) {
+    sw = sapply(names(mk), function(f) {
+      v = if (startsWith(f, 'adt:')) { p = sub('^adt:', '', f); if (is.null(A) || !p %in% rownames(A)) NA else A[p, tr] }
+          else if (f %in% rownames(X)) X[f, tr] else NA
+      if (all(is.na(v))) NA else switchPoint(v, pt[tr], mk[[f]])
+    })
+    median(sw, na.rm = TRUE)
+  })
+  if (any(is.na(ends)) || is.unsorted(ends)) stop('springStages: trunk marker switch points missing or out of order: ',
+                                                  paste(names(ends), round(ends, 3), collapse = ', '))
+  stage = rep(NA_character_, n)
+  stage[tr] = names(trunkMarkers)[findInterval(pt[tr], c(-Inf, ends), left.open = TRUE)]
+  #
+  # branch stages: 0.1-wide pseudotime bins, merged forward until each has 20 cells
+  #
+  levels = names(trunkMarkers)
+  for (L in names(lineages)) {
+    i = which(branch == L)
+    if (length(i) == 0) next
+    bin = floor(pt[i] * 10)
+    grp = integer(length(i)); k = 1; count = 0
+    for (bv in sort(unique(bin))) {
+      grp[bin == bv] = k
+      count = count + sum(bin == bv)
+      if (count >= 20) { k = k + 1; count = 0 }
+    }
+    if (count > 0 && k > 1) grp[grp == k] = k - 1        # small last group joins the one before
+    stage[i] = paste0(L, '_', grp)
+    levels = c(levels, paste0(L, '_', sort(unique(grp))))
+  }
+  ref$spring.pt = pt
+  ref$spring.branch = branch
+  ref$spring.stage = factor(stage, levels)
+  ref$spring.priming = priming
+  for (L in colnames(fate)) ref[[paste0('spring.fate.', L)]] = fate[, L]
+  ref@misc$springStages = list(levels = levels, trunkEnds = ends, lineages = lineages, hscBase = base)
+  ref
+}
+
+#---------------------------------------------------------------------------------------------------------
+# springAssignStages
+#
+#   each query cell gets the weighted-majority stage, branch and priming of its k
+#   nearest reference cells, and their weighted mean pseudotime (springMapToReference).
+#   Cells with mapping confidence below minConf get 'not in reference'.
+#   Pass map to reuse a springMapToReference result.
+#---------------------------------------------------------------------------------------------------------
+springAssignStages <- function(query, ref, map = NULL, minConf = 0.2, dims = 1:30, k = 15) {
+  if (is.null(ref$spring.stage)) stop('springAssignStages: run springStages on the reference first')
+  if (is.null(map)) map = springMapToReference(query, ref, dims, k)
+  vote = function(x) {
+    x = matrix(as.character(x)[map$idx], ncol = ncol(map$idx))
+    x[is.na(x)] = 'NA'
+    u = sort(unique(as.vector(x)))
+    s = sapply(u, function(v) rowSums(map$w * (x == v)))
+    out = u[max.col(matrix(s, ncol = length(u)), ties.method = 'first')]
+    out[out == 'NA'] = NA
+    out
+  }
+  lost = map$conf < minConf
+  lv = c(ref@misc$springStages$levels, 'not in reference')
+  query$spring.ref.conf = map$conf
+  query$spring.pt = rowSums(map$w * matrix(ref$spring.pt[map$idx], ncol = ncol(map$idx)))
+  query$spring.stage = factor(ifelse(lost, 'not in reference', vote(ref$spring.stage)), lv)
+  query$spring.branch = ifelse(lost, 'not in reference', vote(ref$spring.branch))
+  query$spring.priming = ifelse(lost | query$spring.branch != 'Trunk', NA, vote(ref$spring.priming))
+  query
+}
+
+#---------------------------------------------------------------------------------------------------------
+# springStageTable
+#
+#   objs: named list of Seurat objects with spring.stage (reference and/or queries)
+#   returns list(counts, fraction): stage x dataset matrices
+#---------------------------------------------------------------------------------------------------------
+springStageTable <- function(objs) {
+  lv = unique(unlist(lapply(objs, function(o) levels(o$spring.stage))))
+  counts = sapply(objs, function(o) table(factor(as.character(o$spring.stage), lv)))
+  list(counts = counts, fraction = sweep(counts, 2, colSums(counts), '/'))
 }
 
 #---------------------------------------------------------------------------------------------------------
