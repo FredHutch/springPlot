@@ -25,6 +25,7 @@
 library(Rcpp)
 library(Matrix)
 sourceCpp('../c_for_R/spring_sparse.cpp')   # path relative to the R_for_ai project
+source('celltype.R')                         # module scores; Stem.Score roots springStages
 
 #---------------------------------------------------------------------------------------------------------
 # springEdges
@@ -424,7 +425,8 @@ springPlotRef <- function(seuratObj, ref, pull = 1, pullEnd = 0.03, unmappedPull
 #   springAssignStages(obj, ref) : give each query cell the stage of its nearest reference cells
 #   springStageTable(list(...))  : cells and fractions per stage for several datasets
 #
-#   pseudotime: graph distance from the root (top 5% rootScore among 'HSC') along the
+#   pseudotime: graph distance from the root (top 5% rootScore among 'HSC'; Stem.Score
+#     is computed with cellTypeScoring if missing) along the
 #     spring graph, edge length = distance in a PCA without cell-cycle genes (cycling
 #     cells otherwise look far away and the B lineage comes out backwards); 99th pct = 1
 #   fates: chance that a random walk on the spring graph reaches each lineage's end
@@ -497,6 +499,10 @@ springStages <- function(ref, labels = 'predicted.celltype.l2', rootScore = 'Ste
   g = igraph::graph_from_data_frame(data.frame(es$i, es$j, weight = sqrt(rowSums((pc[es$i, ] - pc[es$j, ])^2))),
                                     directed = FALSE, vertices = data.frame(1:n))
   hsc = which(lab == 'HSC')
+  if (!rootScore %in% colnames(ref@meta.data)) {
+    if (rootScore != 'Stem.Score') stop("springStages: no '", rootScore, "' column")
+    ref = cellTypeScoring(ref, cellTypeModulesCD34)
+  }
   sc = ref[[rootScore, drop = TRUE]]
   root = hsc[sc[hsc] >= quantile(sc[hsc], 0.95)]
   pt = colMeans(igraph::distances(g, v = root, to = igraph::V(g), weights = igraph::E(g)$weight))
