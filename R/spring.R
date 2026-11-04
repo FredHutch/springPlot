@@ -434,7 +434,8 @@ springPlotRef <- function(seuratObj, ref, pull = 1, pullEnd = 0.03, unmappedPull
 #   branch: a fate of 0.5 or more (more likely than not to end there), otherwise trunk
 #   priming (trunk cells): fates relative to their mean in HSC, renormalised; a
 #     relative fate of 0.3 or more (0.17 = unbiased, 6 fates) names the primed lineage
-#   trunk stages: pseudotime cut where groups of markers switch (springTrunkMarkers);
+#   trunk stages: pseudotime cut where groups of markers switch (springTrunkMarkers),
+#     plus cycling_HSC: cycling trunk cells with an HSC-level Stem.Score (markCyclingHSC);
 #     branch stages: 0.1-wide pseudotime bins along each branch, merged up to 20 cells
 #---------------------------------------------------------------------------------------------------------
 springLineages = list(Erythroid = c('Early Eryth', 'Late Eryth'), Megakaryocyte = 'Prog Mk', BaEoMa = 'BaEoMa',
@@ -481,10 +482,7 @@ springStages <- function(ref, labels = 'predicted.celltype.l2', rootScore = 'Ste
   #
   # cycle-free PCA on the variable features
   #
-  if (!all(c('S.Score', 'G2M.Score') %in% colnames(ref@meta.data))) {
-    ref = CellCycleScoring(ref, s.features = cc.genes.updated.2019$s.genes,
-                           g2m.features = cc.genes.updated.2019$g2m.genes)
-  }
+  ref = ensureCycleAndStem(ref)
   X = LayerData(ref, 'data')
   vf = VariableFeatures(ref)
   ccs = ref$S.Score + ref$G2M.Score
@@ -499,10 +497,7 @@ springStages <- function(ref, labels = 'predicted.celltype.l2', rootScore = 'Ste
   g = igraph::graph_from_data_frame(data.frame(es$i, es$j, weight = sqrt(rowSums((pc[es$i, ] - pc[es$j, ])^2))),
                                     directed = FALSE, vertices = data.frame(1:n))
   hsc = which(lab == 'HSC')
-  if (!rootScore %in% colnames(ref@meta.data)) {
-    if (rootScore != 'Stem.Score') stop("springStages: no '", rootScore, "' column")
-    ref = cellTypeScoring(ref, cellTypeModulesCD34)
-  }
+  if (!rootScore %in% colnames(ref@meta.data)) stop("springStages: no '", rootScore, "' column")
   sc = ref[[rootScore, drop = TRUE]]
   root = hsc[sc[hsc] >= quantile(sc[hsc], 0.95)]
   pt = colMeans(igraph::distances(g, v = root, to = igraph::V(g), weights = igraph::E(g)$weight))
@@ -541,10 +536,12 @@ springStages <- function(ref, labels = 'predicted.celltype.l2', rootScore = 'Ste
                                                   paste(names(ends), round(ends, 3), collapse = ', '))
   stage = rep(NA_character_, n)
   stage[tr] = names(trunkMarkers)[findInterval(pt[tr], c(-Inf, ends), left.open = TRUE)]
+  ch = markCyclingHSC(ref, stage, names(trunkMarkers))
+  stage = ch$stage
   #
   # branch stages: 0.1-wide pseudotime bins, merged forward until each has 20 cells
   #
-  levels = names(trunkMarkers)
+  levels = append(names(trunkMarkers), 'cycling_HSC', after = 1)
   for (L in names(lineages)) {
     i = which(branch == L)
     if (length(i) == 0) next
@@ -564,8 +561,39 @@ springStages <- function(ref, labels = 'predicted.celltype.l2', rootScore = 'Ste
   ref$spring.stage = factor(stage, levels)
   ref$spring.priming = priming
   for (L in colnames(fate)) ref[[paste0('spring.fate.', L)]] = fate[, L]
-  ref@misc$springStages = list(levels = levels, trunkEnds = ends, lineages = lineages, hscBase = base)
+  ref@misc$springStages = list(levels = levels, trunkStages = names(trunkMarkers), trunkEnds = ends,
+                               lineages = lineages, hscBase = base, cyclingHSCThreshold = ch$threshold)
   ref
+}
+
+# Phase (CellCycleScoring) and Stem.Score (cellTypeScoring, CD34 gene sets) if missing
+ensureCycleAndStem <- function(obj) {
+  if (!all(c('S.Score', 'G2M.Score', 'Phase') %in% colnames(obj@meta.data))) {
+    obj = CellCycleScoring(obj, s.features = cc.genes.updated.2019$s.genes,
+                           g2m.features = cc.genes.updated.2019$g2m.genes)
+  }
+  if (!'Stem.Score' %in% colnames(obj@meta.data)) obj = cellTypeScoring(obj, cellTypeModulesCD34)
+  obj
+}
+
+#---------------------------------------------------------------------------------------------------------
+# markCyclingHSC
+#
+#   cycling HSC: trunk cells in S or G2M phase that keep the HSC programme, i.e. a
+#   Stem.Score at least the 10th percentile of the dataset's own (quiescent) LT_HSC
+#   cells. The spring graph keeps cycling cells together, so these sit up the trunk
+#   among cycling progenitors and pseudotime alone would call them very_early_trunk.
+#   With fewer than minLT LT_HSC cells (e.g. AML) the reference threshold is used.
+#   returns list(stage, threshold)
+#---------------------------------------------------------------------------------------------------------
+markCyclingHSC <- function(obj, stage, trunkStages, q = 0.10, minLT = 30, fallback = NA) {
+  s = obj$Stem.Score
+  lt = stage %in% 'LT_HSC'
+  thr = if (sum(lt) >= minLT) unname(quantile(s[lt], q)) else fallback
+  if (is.na(thr)) stop('markCyclingHSC: too few LT_HSC cells and no reference threshold')
+  ch = stage %in% trunkStages & obj$Phase != 'G1' & s >= thr
+  stage[ch] = 'cycling_HSC'
+  list(stage = stage, threshold = thr)
 }
 
 #---------------------------------------------------------------------------------------------------------
@@ -574,11 +602,16 @@ springStages <- function(ref, labels = 'predicted.celltype.l2', rootScore = 'Ste
 #   each query cell gets the weighted-majority stage, branch and priming of its k
 #   nearest reference cells, and their weighted mean pseudotime (springMapToReference).
 #   Cells with mapping confidence below minConf get 'not in reference'.
+#   cycling_HSC is decided from the query's own cells (markCyclingHSC), not by vote:
+#   reference cycling HSCs count as their pseudotime stage in the vote. Phase and
+#   Stem.Score are computed if missing (this also sets CellType, see cellTypeScoring).
 #   Pass map to reuse a springMapToReference result.
 #---------------------------------------------------------------------------------------------------------
 springAssignStages <- function(query, ref, map = NULL, minConf = 0.2, dims = 1:30, k = 15) {
   if (is.null(ref$spring.stage)) stop('springAssignStages: run springStages on the reference first')
   if (is.null(map)) map = springMapToReference(query, ref, dims, k)
+  ss = ref@misc$springStages
+  query = ensureCycleAndStem(query)
   vote = function(x) {
     x = matrix(as.character(x)[map$idx], ncol = ncol(map$idx))
     x[is.na(x)] = 'NA'
@@ -589,10 +622,15 @@ springAssignStages <- function(query, ref, map = NULL, minConf = 0.2, dims = 1:3
     out
   }
   lost = map$conf < minConf
-  lv = c(ref@misc$springStages$levels, 'not in reference')
+  lv = c(ss$levels, 'not in reference')
   query$spring.ref.conf = map$conf
   query$spring.pt = rowSums(map$w * matrix(ref$spring.pt[map$idx], ncol = ncol(map$idx)))
-  query$spring.stage = factor(ifelse(lost, 'not in reference', vote(ref$spring.stage)), lv)
+  refStage = as.character(ref$spring.stage)
+  i = refStage %in% 'cycling_HSC'
+  refStage[i] = ss$trunkStages[findInterval(ref$spring.pt[i], c(-Inf, ss$trunkEnds), left.open = TRUE)]
+  stage = ifelse(lost, 'not in reference', vote(refStage))
+  stage = markCyclingHSC(query, stage, ss$trunkStages, fallback = ss$cyclingHSCThreshold)$stage
+  query$spring.stage = factor(stage, lv)
   query$spring.branch = ifelse(lost, 'not in reference', vote(ref$spring.branch))
   query$spring.priming = ifelse(lost | query$spring.branch != 'Trunk', NA, vote(ref$spring.priming))
   query
