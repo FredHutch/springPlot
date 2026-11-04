@@ -19,6 +19,8 @@
 #  springStages(ref), springAssignStages(obj, ref), springStageTable(list(...)) :
 #      maturation stages (LT_HSC, trunk stages, branch stages) on the reference and
 #      counts of cells per stage for datasets mapped to it.
+#  springFlow(obj) : steady-state cell flow through the trunk stages from their cycling
+#      fractions; divisions from the HSC pool to the branches (k) and days in the trunk.
 #
 #  Mark Enstrom
 #
@@ -484,12 +486,7 @@ springStages <- function(ref, labels = 'predicted.celltype.l2', rootScore = 'Ste
   #
   ref = ensureCycleAndStem(ref)
   X = LayerData(ref, 'data')
-  vf = VariableFeatures(ref)
-  ccs = ref$S.Score + ref$G2M.Score
-  r = apply(as.matrix(X[vf, ]), 1, function(v) suppressWarnings(cor(v, ccs)))
-  keep = setdiff(vf, c(unlist(cc.genes.updated.2019), names(which(abs(r) > 0.3))))
-  sdata = ScaleData(ref, features = keep, verbose = FALSE)
-  pc = irlba::prcomp_irlba(t(LayerData(sdata, 'scale.data')[keep, ]), n = dims, center = FALSE)$x
+  pc = cycleFreePCA(ref, dims)
   #
   # pseudotime
   #
@@ -564,6 +561,20 @@ springStages <- function(ref, labels = 'predicted.celltype.l2', rootScore = 'Ste
   ref@misc$springStages = list(levels = levels, trunkStages = names(trunkMarkers), trunkEnds = ends,
                                lineages = lineages, hscBase = base, cyclingHSCThreshold = ch$threshold)
   ref
+}
+
+# PCA on the variable features without cell-cycle genes (cc.genes.updated.2019 and genes
+# correlated |r| > 0.3 with S.Score + G2M.Score); cells x dims
+cycleFreePCA <- function(obj, dims = 30) {
+  X = LayerData(obj, 'data')
+  vf = VariableFeatures(obj)
+  ccs = obj$S.Score + obj$G2M.Score
+  r = apply(as.matrix(X[vf, ]), 1, function(v) suppressWarnings(cor(v, ccs)))
+  keep = setdiff(vf, c(unlist(cc.genes.updated.2019), names(which(abs(r) > 0.3))))
+  sdata = ScaleData(obj, features = keep, verbose = FALSE)
+  pc = irlba::prcomp_irlba(t(LayerData(sdata, 'scale.data')[keep, ]), n = dims, center = FALSE)$x
+  rownames(pc) = colnames(obj)
+  pc
 }
 
 # Phase (CellCycleScoring) and Stem.Score (cellTypeScoring, CD34 gene sets) if missing
@@ -646,6 +657,92 @@ springStageTable <- function(objs) {
   lv = unique(unlist(lapply(objs, function(o) levels(o$spring.stage))))
   counts = sapply(objs, function(o) table(factor(as.character(o$spring.stage), lv)))
   list(counts = counts, fraction = sweep(counts, 2, colSums(counts), '/'))
+}
+
+#---------------------------------------------------------------------------------------------------------
+# springFlow
+#
+#   steady-state cell flow through the trunk, from the cycling fractions per stage and
+#   where the branches leave the trunk. All flows are cells/day at the scale of the
+#   sample (multiply by total CD34+ cells / ncol(obj) for the body).
+#
+#   births: a stage with fraction f in S/G2M, S+G2+M lasting phaseHours, has cycle time
+#     Tc from f = 2 - 2^(1 - T/Tc) (age structure of an amplifying population) and
+#     makes n * log(2) / Tc new cells/day
+#   HSC pool: LT_HSC + cycling_HSC; with nothing above it, at steady state it exports
+#     what it makes, which is the first input row ('HSC pool'); F0 gives other inputs
+#   exits: from each trunk stage (very_early_trunk_1 ... late_trunk, in order) cells go
+#     to later trunk stages or to a lineage in proportion to their edge weight in the
+#     graph ('cyclefree': SNN on cycleFreePCA, or 'spring': the layout's graph)
+#   per stage: out = in + births, divisions = log2(out / in), days = mean residence
+#   k: divisions from entering the trunk to leaving it, averaged over the cells leaving
+#   branch stages: own births, input from the trunk, output (leaving the CD34+ sample if
+#     no death) and divisions inside = log2(output / input)
+#
+#   needs spring.stage (springStages or springAssignStages), Phase and the spring graph
+#   returns list(k, trunk, branches, exits, hsc)
+#---------------------------------------------------------------------------------------------------------
+springFlow <- function(obj, F0 = c(10, 5, 2, 1, 0.5), phaseHours = 11, graph = c('cyclefree', 'spring'), dims = 30) {
+  graph = match.arg(graph)
+  if (is.null(obj$spring.stage)) stop('springFlow: no spring.stage, run springStages or springAssignStages first')
+  obj = ensureCycleAndStem(obj)
+  st = as.character(obj$spring.stage)
+  cyc = obj$Phase != 'G1'
+  chain = setdiff(names(springTrunkMarkers), 'LT_HSC')
+  lin = unique(sub('_[0-9]+$', '', grep('_[0-9]+$', setdiff(st, c(chain, NA)), value = TRUE)))
+  grp = ifelse(grepl('_[0-9]+$', st) & !st %in% chain, sub('_[0-9]+$', '', st), st)
+  if (graph == 'spring') {
+    e = obj[['spring']]@misc$edges
+    W = e + t(e)
+  } else {
+    pc = cycleFreePCA(obj, dims)
+    obj[['pcafree']] = CreateDimReducObject(pc, key = 'pcafree_', assay = DefaultAssay(obj))
+    obj = FindNeighbors(obj, reduction = 'pcafree', dims = 1:dims, graph.name = c('free_nn', 'free_snn'), verbose = FALSE)
+    W = as(obj[['free_snn']], 'dgCMatrix')
+    W@x = W@x^2
+    diag(W) = 0
+  }
+  T = phaseHours / 24
+  births = function(f) ifelse(f >= 1, log(2) / T, log(2) * (1 - log2(2 - f)) / T)   # per cell per day
+  exits = t(sapply(seq_along(chain), function(i) {
+    a = st %in% chain[i]
+    nxt = if (i < length(chain)) sum(W[a, st %in% chain[-(1:i)]]) else 0
+    br = sapply(lin, function(L) sum(W[a, grp %in% L]))
+    c(next_trunk = nxt, br) / (nxt + sum(br))
+  }))
+  rownames(exits) = chain
+  n = sapply(chain, function(s) sum(st %in% s))
+  f = sapply(chain, function(s) mean(cyc[st %in% s]))
+  b = n * births(f)
+  isH = st %in% c('LT_HSC', 'cycling_HSC')
+  hsc = c(cells = sum(isH), cycling = mean(cyc[isH]), births = sum(isH) * births(mean(cyc[isH])))
+  run = function(F0) {
+    Fin = F0; G = 0; out = setNames(numeric(length(lin)), lin); kL = out
+    trunk = data.frame(cells = n, cycling = f, births = b, input = 0, output = 0, divisions = 0, days = 0)
+    for (i in seq_along(chain)) {
+      Fout = Fin + b[i]
+      m = log2(Fout / Fin)
+      G = G + m
+      trunk[i, c('input', 'output', 'divisions', 'days')] = c(Fin, Fout, m, n[i] / ((Fout - Fin) / log(Fout / Fin)))
+      ex = Fout * exits[i, lin]
+      kL = kL + ex * G
+      out = out + ex
+      Fin = Fout * exits[i, 'next_trunk']
+    }
+    list(trunk = trunk, out = out, kL = kL / out, k = sum(kL) / sum(out))
+  }
+  F0 = c(`HSC pool` = unname(hsc['births']), setNames(F0, F0))
+  runs = lapply(F0, run)
+  k = data.frame(input = F0, k = sapply(runs, `[[`, 'k'), days = sapply(runs, function(x) sum(x$trunk$days)),
+                 trunk_output = sapply(runs, function(x) sum(x$out)), t(sapply(runs, `[[`, 'kL')), check.names = FALSE)
+  r1 = runs[[1]]
+  branches = t(sapply(lin, function(L) {
+    s = unique(st[grp %in% L])
+    own = sum(sapply(s, function(x) sum(st %in% x) * births(mean(cyc[st %in% x]))))
+    c(cells = sum(grp %in% L), births = own, input = r1$out[[L]], output = r1$out[[L]] + own,
+      divisions = log2((r1$out[[L]] + own) / r1$out[[L]]))
+  }))
+  list(k = k, trunk = r1$trunk, branches = as.data.frame(branches), exits = exits, hsc = hsc)
 }
 
 #---------------------------------------------------------------------------------------------------------
