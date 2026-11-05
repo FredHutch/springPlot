@@ -21,6 +21,8 @@
 #      counts of cells per stage for datasets mapped to it.
 #  springFlow(obj) : steady-state cell flow through the trunk stages from their cycling
 #      fractions; divisions from the HSC pool to the branches (k) and days in the trunk.
+#  springTrunkDivisions(obj, fl) : that flow's division count spread over the cells, as
+#      spring.div / spring.div.bin, so it can be plotted on the layout.
 #
 #  Mark Enstrom
 #
@@ -743,6 +745,86 @@ springFlow <- function(obj, F0 = c(10, 5, 2, 1, 0.5), phaseHours = 11, graph = c
       divisions = log2((r1$out[[L]] + own) / r1$out[[L]]))
   }))
   list(k = k, trunk = r1$trunk, branches = as.data.frame(branches), exits = exits, hsc = hsc)
+}
+
+#---------------------------------------------------------------------------------------------------------
+# springTrunkDivisions
+#
+#   per-cell division count: how many divisions a cell's ancestors have made since the
+#   cell left the HSC pool. springFlow gives this per stage (log2(output / input)); this
+#   spreads it over the cells so it can be plotted.
+#
+#   trunk cells: the cumulative division count at the stage boundaries, interpolated
+#     linearly in spring.pt inside each stage (divisions accrue through a stage, not at
+#     its edge). LT_HSC and cycling_HSC are the starting pool, so 0.
+#   branch cells (branches = TRUE): the divisions made before leaving the trunk, averaged
+#     over the trunk stages that feed this lineage weighted by the flux each one sends
+#     (the per-lineage k of springFlow), plus the lineage's own internal divisions
+#     interpolated over the branch's pseudotime range.
+#   cells with no stage ('not in reference') stay NA.
+#
+#   input: cells/day entering the trunk. The default is the run springFlow returns in
+#     $trunk (the HSC pool exporting its own births); any other value re-runs the flow
+#     recursion on the same births and exit fractions, which is what the F0 rows of
+#     fl$k do. Division counts depend on this choice - a smaller input means more
+#     divisions for the same output.
+#
+#   adds spring.div (numeric) and spring.div.bin (factor, for DimPlot)
+#---------------------------------------------------------------------------------------------------------
+springTrunkDivisions <- function(obj, fl, input = NULL, branches = TRUE, breaks = c(0, 1, 2, 3, 4, 5, 7, Inf)) {
+  if (is.null(obj$spring.pt) || is.null(obj$spring.stage)) stop('springTrunkDivisions: needs spring.pt and spring.stage')
+  ss = obj@misc$springStages
+  if (is.null(ss)) stop('springTrunkDivisions: object has no misc$springStages, run springStages on it')
+  chain = rownames(fl$trunk)
+  ends = ss$trunkEnds
+  st = as.character(obj$spring.stage)
+  pt = obj$spring.pt
+  ptMax = max(pt[st %in% chain], na.rm = TRUE)
+  edges = c(unname(ends), ptMax)                 # stage i runs from edges[i] to edges[i + 1]
+
+  # flow recursion again, so a different input can be used; births and exits are fl's
+  b = fl$trunk$births
+  nxt = fl$exits[, 'next_trunk']
+  Fin = if (is.null(input)) fl$trunk$input[1] else input
+  div = Fout = numeric(length(chain))
+  for (i in seq_along(chain)) {
+    Fout[i] = Fin + b[i]
+    div[i] = log2(Fout[i] / Fin)
+    Fin = Fout[i] * nxt[i]
+  }
+  G = c(0, cumsum(div))                          # divisions at each stage boundary
+
+  d = rep(NA_real_, ncol(obj))
+  d[st %in% c('LT_HSC', 'cycling_HSC')] = 0
+  for (i in seq_along(chain)) {
+    s = which(st == chain[i] & !is.na(pt))
+    if (!length(s)) next
+    u = (pmin(pmax(pt[s], edges[i]), edges[i + 1]) - edges[i]) / max(edges[i + 1] - edges[i], 1e-9)
+    d[s] = G[i] + u * div[i]
+  }
+
+  if (branches) {
+    lin = setdiff(colnames(fl$exits), 'next_trunk')
+    grp = ifelse(grepl('_[0-9]+$', st) & !st %in% chain, sub('_[0-9]+$', '', st), st)
+    for (L in lin) {
+      s = which(grp == L & !is.na(pt))
+      if (!length(s)) next
+      flux = Fout * fl$exits[, L]                # cells/day this lineage takes from each stage
+      if (sum(flux) <= 0) next
+      atExit = sum(flux * G[-1]) / sum(flux)     # divisions already made on leaving the trunk
+      own = fl$branches[L, 'births']
+      inside = log2((sum(flux) + own) / sum(flux))
+      r = range(pt[s])
+      u = if (diff(r) > 0) (pt[s] - r[1]) / diff(r) else 0
+      d[s] = atExit + u * inside
+    }
+  }
+
+  obj$spring.div = d
+  obj$spring.div.bin = cut(d, breaks = breaks, include.lowest = TRUE, right = FALSE,
+                           labels = paste0(head(breaks, -1), '-', ifelse(is.infinite(tail(breaks, -1)), 'max',
+                                                                        tail(breaks, -1))))
+  obj
 }
 
 #---------------------------------------------------------------------------------------------------------
