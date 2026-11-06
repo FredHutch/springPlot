@@ -23,6 +23,8 @@
 #      fractions; divisions from the HSC pool to the branches (k) and days in the trunk.
 #  springTrunkDivisions(obj, fl) : that flow's division count spread over the cells, as
 #      spring.div / spring.div.bin, so it can be plotted on the layout.
+#  springSimulate(obj, fl) : that flow run forward as individual cells, to be checked
+#      against the one thing the flow never used - the density along spring.pt.
 #
 #  Mark Enstrom
 #
@@ -825,6 +827,248 @@ springTrunkDivisions <- function(obj, fl, input = NULL, branches = TRUE, breaks 
                            labels = paste0(head(breaks, -1), '-', ifelse(is.infinite(tail(breaks, -1)), 'max',
                                                                         tail(breaks, -1))))
   obj
+}
+
+#---------------------------------------------------------------------------------------------------------
+# springSimulate
+#
+#   forward simulation of cells through the trunk from springFlow's parameters. One cell is
+#   one agent with a position in spring.pt, a division timer, a division count and a clone
+#   label; the population is advanced in steps of dt days.
+#
+#   per step: new cells enter at the foot of the trunk (Poisson, mean input * dt), every cell
+#     moves v(pt) * dt along pt, divides when its timer runs out (both cells keep the parent's
+#     count + 1 and draw new timers), dies with probability death * dt, and on reaching the end
+#     of its stage either enters the next stage or leaves down a branch, drawn from fl$exits
+#
+#   growth rate: lambda = births / cells per stage, which is exactly (Fout - Fin) / cells, so
+#     the flux amplifies as exp(lambda * t) and the standing count per stage and the fluxes
+#     reproduce springFlow in expectation - they are consistency checks, not predictions
+#   cv: coefficient of variation of the cell cycle time, the one thing the cycling fraction
+#     cannot measure. Cycle times are gamma with this cv and a mean set by Euler-Lotka
+#     (2 * E[exp(-lambda * T)] = 1), so the growth rate is lambda whatever cv is - but the
+#     divisions a cell has actually made depends on it: cv -> 0 (a clock) gives springFlow's
+#     k = log2(fold), cv = 1 (memoryless) gives 2 * ln(fold) = 1.386 * k, because an
+#     amplifying population is dominated by its most-divided lineages
+#   speed  'stage'    v = stage width / springFlow's residence time (so the per-stage standing
+#                     count is forced; the shape of the density inside each stage, and whether
+#                     it is continuous across the boundaries, are free)
+#          'constant' one v for the whole trunk, the same total transit time - the null in which
+#                     density follows flux alone
+#          'density'  v = F(pt) / rho(pt) with rho the observed density and F built up from it
+#                     by dF = lambda * rho * dpt. This one is fitted to the density, so the
+#                     density is no longer a test and the output is the residence-time profile
+#   exitAt 'end'   all the branching from a stage happens at its far edge, as in springFlow
+#          'along' cells leave anywhere in the stage, at a constant hazard per unit pt that
+#                  reproduces the same surviving fraction. late_trunk is 0.37 pt wide and 96%
+#                  of all exits are from it, so this changes the density a lot and 'end'
+#                  piles cells up at the branch point where the data has few
+#   blockAt: beyond this pt, speed is multiplied by blockLeak, the division rate by blockDiv and
+#     blockDeath is added to the death rate - the AML pile-up test. Note that a block with no
+#     extra death or slower division has no steady state: the compartment grows without bound
+#   nclone: draw each entering cell's label from this many HSC clones (0 = every entering cell
+#     its own clone) - the barcode test
+#
+#   burn days are discarded, then the population is sampled every snap days for record days;
+#   the density and the stage counts are averaged over those samples, since all cells of one
+#   founder travel together and a single snapshot is very noisy. The whole cascade hangs off a
+#   Poisson inflow, so the standing count has a ~20% sampling error over 100 days at input 1 -
+#   use record in the thousands of days (or a larger input) before reading the counts closely.
+#
+#   needs spring.pt, spring.stage and a springFlow result; the stage boundaries come from
+#   misc$springStages$trunkEnds on a reference, from `ends`, or from the object's own stages
+#   returns list(cells, stageCounts, density, profile, exits, k, divisions, clones, transit, params);
+#   cells is the last snapshot (very noisy), profile the time average over the record window
+#---------------------------------------------------------------------------------------------------------
+# stableResidual: time to the next division for a cell entering the trunk. A newly made cell
+#   would be wrong - founders would all be in phase and each cohort would grow in steps rather
+#   than as exp(lambda t). This draws from the stable age structure of a population growing at
+#   lambda, where age density is proportional to exp(-lambda a) P(T > a): the joint density of
+#   (cycle length T, age a) is f(T) exp(-lambda a) on 0 < a < T, so T is size-biased by
+#   (1 - exp(-lambda T)) and a is exponential truncated to [0, T].
+#---------------------------------------------------------------------------------------------------------
+stableResidual <- function(n, shape, scale, lambda) {
+  r = numeric(0)
+  while (length(r) < n) {
+    m = 3 * (n - length(r)) + 10
+    T = rgamma(m, shape = shape, scale = scale)
+    T = T[runif(m) < (1 - exp(-lambda * T))]
+    u = runif(length(T))
+    r = c(r, T + log(1 - u * (1 - exp(-lambda * T))) / lambda)
+  }
+  r[seq_len(n)]
+}
+
+#---------------------------------------------------------------------------------------------------------
+springSimulate <- function(obj, fl, ends = NULL, input = 1, record = 100, burn = NULL, dt = 0.01, cv = 0.3, death = 0,
+                           speed = c('stage', 'constant', 'density'), exitAt = c('end', 'along'), blockAt = NA, blockLeak = 0,
+                           blockDiv = 1, blockDeath = 0, nclone = 0, snap = 0.5, maxCells = 2e5,
+                           bw = NULL, seed = 42) {
+  speed = match.arg(speed); exitAt = match.arg(exitAt)
+  if (is.null(obj$spring.pt) || is.null(obj$spring.stage)) stop('springSimulate: needs spring.pt and spring.stage')
+  if (cv <= 0) cv = 1e-3
+  set.seed(seed)
+  chain = rownames(fl$trunk)
+  lin = setdiff(colnames(fl$exits), 'next_trunk')
+  stg = as.character(obj$spring.stage)
+  ptAll = obj$spring.pt
+  keep = stg %in% chain & !is.na(ptAll)
+  ns = length(chain)
+  if (is.null(ends)) {                                   # the reference stores the measured cuts
+    ss = obj@misc$springStages
+    if (!is.null(ss$trunkEnds)) {
+      ends = unname(ss$trunkEnds)
+    } else {                                             # mapped object: the stages overlap in pt,
+      m = sapply(chain, function(x) median(ptAll[stg == x & !is.na(ptAll)]))   # so cut between
+      ends = cummax(c(min(ptAll[keep]), (head(m, -1) + tail(m, -1)) / 2))      # their medians
+      warning('springSimulate: no misc$springStages$trunkEnds - cutting between the stage medians; pass the reference\'s ends instead')
+    }
+  }
+  edges = c(unname(ends), max(ptAll[keep]))              # stage i runs from edges[i] to edges[i + 1]
+  width = diff(edges)
+  if (is.null(bw)) bw = edges[ns + 1] / 40
+
+  lambda = fl$trunk$births / fl$trunk$cells               # growth rate per cell per day
+  shape = 1 / cv^2                                        # gamma cycle time, mean from Euler-Lotka
+  scale = (2^(cv^2) - 1) / lambda                         #   2 * E[exp(-lambda T)] = 1
+  nxt = fl$exits[, 'next_trunk']
+  Fin = input; dayStage = numeric(ns)
+  for (i in seq_len(ns)) {                                # springFlow's recursion, at this input
+    Fout = Fin + fl$trunk$births[i]
+    dayStage[i] = fl$trunk$cells[i] / ((Fout - Fin) / log(Fout / Fin))
+    Fin = Fout * nxt[i]
+  }
+
+  # the speed, on a fine grid so the three options share one code path in the loop
+  gp = seq(edges[1], edges[ns + 1], length.out = 2001)
+  dx = diff(gp)[1]
+  gs = pmin(findInterval(gp, edges, all.inside = TRUE), ns)
+  if (speed == 'stage') {
+    vg = (width / dayStage)[gs]
+  } else if (speed == 'constant') {
+    vg = rep(sum(width) / sum(dayStage), length(gp))
+  } else {
+    kd = density(ptAll[keep], bw = bw, from = edges[1], to = edges[ns + 1], n = length(gp))
+    rho = kd$y / sum(kd$y * dx) * sum(keep)               # observed cells per unit pt
+    Fg = numeric(length(gp)); f = input
+    for (j in seq_along(gp)) {                            # dF = lambda * rho * dpt, less the branch exits
+      if (j > 1 && gs[j] != gs[j - 1]) f = f * nxt[gs[j - 1]]
+      Fg[j] = f
+      f = f + lambda[gs[j]] * rho[j] * dx
+    }
+    vg = Fg / pmax(rho, 1e-9)
+  }
+
+  if (is.null(burn)) burn = ceiling(4 * sum(dayStage))
+  nb = round(burn / dt); steps = nb + round(record / dt)
+  every = max(1L, round(snap / dt))
+  P = cbind(nxt, fl$exits[, lin, drop = FALSE])           # destination on leaving a stage
+  cum = t(apply(P, 1, cumsum)); nd = ncol(cum)
+  #  exitAt = 'along': instead of all the branching happening at the stage's far edge, cells
+  #  leave anywhere in the stage. A constant hazard per unit pt reproduces the stage's measured
+  #  surviving fraction at its far edge; the last stage, where nothing survives, uses
+  #  1 / (distance left) so that every cell has gone by the end.
+  hcon = c(-log(pmax(head(nxt, -1), 1e-12)) / head(width, -1), 0)
+  cumL = t(apply(fl$exits[, lin, drop = FALSE], 1, function(x) cumsum(x) / sum(x)))
+  pt = numeric(0); sg = integer(0); tn = numeric(0); dv = numeric(0); cl = integer(0)
+  exL = exD = exC = list()
+  hist = numeric(length(gp)); scnt = numeric(ns)
+  nex = 0L; nsn = 0L; nextClone = 0L; blown = FALSE
+  for (s in seq_len(steps)) {
+    nin = rpois(1, input * dt)
+    if (nin) {
+      ids = if (nclone > 0) sample.int(nclone, nin, replace = TRUE) else nextClone + seq_len(nin)
+      if (nclone <= 0) nextClone = nextClone + nin
+      pt = c(pt, rep(edges[1], nin)); sg = c(sg, rep(1L, nin))
+      tn = c(tn, stableResidual(nin, shape, scale[1], lambda[1]))
+      dv = c(dv, numeric(nin)); cl = c(cl, as.integer(ids))
+    }
+    if (!length(pt)) next
+    blocked = if (is.na(blockAt)) FALSE else pt >= blockAt
+    vc = vg[findInterval(pt, gp, all.inside = TRUE)]
+    if (!identical(blocked, FALSE)) vc[blocked] = vc[blocked] * blockLeak
+    pt = pt + vc * dt
+    # divide: the timer runs at blockDiv beyond the block, so the cycle lengthens there
+    rate = if (identical(blocked, FALSE)) 1 else ifelse(blocked, blockDiv, 1)
+    tn = tn - dt * rate
+    d = which(tn <= 0)
+    if (length(d)) {
+      dv[d] = dv[d] + 1
+      tn[d] = rgamma(length(d), shape = shape, scale = scale[sg[d]])
+      pt = c(pt, pt[d]); sg = c(sg, sg[d]); dv = c(dv, dv[d]); cl = c(cl, cl[d])
+      tn = c(tn, rgamma(length(d), shape = shape, scale = scale[sg[d]]))
+    }
+    if (death > 0 || blockDeath > 0) {
+      mu = death + (if (is.na(blockAt)) 0 else ifelse(pt >= blockAt, blockDeath, 0))
+      a = runif(length(pt)) >= mu * dt
+      pt = pt[a]; sg = sg[a]; tn = tn[a]; dv = dv[a]; cl = cl[a]
+    }
+    if (exitAt == 'along') {
+      hz = ifelse(sg < ns, hcon[pmin(sg, ns)], 1 / pmax(edges[ns + 1] - pt, 1e-6))
+      vn = vg[findInterval(pt, gp, all.inside = TRUE)]   # vc predates the divisions, so redo it
+      if (!is.na(blockAt)) vn[pt >= blockAt] = vn[pt >= blockAt] * blockLeak
+      e = which(runif(length(pt)) < 1 - exp(-hz * vn * dt))
+      if (length(e)) {
+        u = 1 - runif(length(e))
+        dl = pmin(rowSums(u > cumL[sg[e], , drop = FALSE]) + 1L, length(lin))
+        if (s > nb) { nex = nex + 1L; exL[[nex]] = dl; exD[[nex]] = dv[e]; exC[[nex]] = cl[e] }
+        pt = pt[-e]; sg = sg[-e]; tn = tn[-e]; dv = dv[-e]; cl = cl[-e]
+      }
+    }
+    w = which(pt >= edges[sg + 1])
+    if (length(w)) {
+      u = 1 - runif(length(w))                            # (0, 1], so a stage with nxt = 0 always exits
+      dest = if (exitAt == 'along') rep(1L, length(w))     # the branching already happened inside
+             else pmin(rowSums(u > cum[sg[w], , drop = FALSE]) + 1L, nd)
+      dest[sg[w] >= ns] = 2L                              # nothing continues past the last stage
+      go = w[dest == 1L]; out = w[dest > 1L]
+      if (length(go)) {
+        tn[go] = tn[go] * scale[sg[go] + 1L] / scale[sg[go]]   # same phase, the new stage's cycle length
+        sg[go] = sg[go] + 1L
+      }
+      if (length(out)) {
+        if (s > nb) {
+          nex = nex + 1L
+          exL[[nex]] = dest[dest > 1L] - 1L; exD[[nex]] = dv[out]; exC[[nex]] = cl[out]
+        }
+        pt = pt[-out]; sg = sg[-out]; tn = tn[-out]; dv = dv[-out]; cl = cl[-out]
+      }
+    }
+    if (s > nb && s %% every == 0L) {                      # a histogram, so a long record stays cheap
+      nsn = nsn + 1L
+      hist = hist + tabulate(findInterval(pt, gp, all.inside = TRUE), nbins = length(gp))
+      scnt = scnt + tabulate(sg, nbins = ns)
+    }
+    if (length(pt) > maxCells) { blown = TRUE; break }
+  }
+  if (blown) warning(sprintf('springSimulate: population passed maxCells (%g) at day %.1f - no steady state with these parameters',
+                             maxCells, s * dt))
+
+  eL = unlist(exL); eD = unlist(exD); eC = unlist(exC)
+  fL = factor(lin[eL], lin)
+  exits = data.frame(lineage = lin,
+                     per_day = if (length(eL)) as.numeric(table(fL)) / record else 0,
+                     divisions = if (length(eD)) as.numeric(tapply(eD, fL, mean)) else NA_real_,
+                     row.names = NULL)
+  kdS = if (sum(hist) > 0) density(gp, weights = hist / sum(hist), bw = bw, from = edges[1],
+                                   to = edges[ns + 1], n = 512)
+        else list(x = seq(edges[1], edges[ns + 1], length.out = 512), y = rep(NA_real_, 512))
+  kdO = density(ptAll[keep], bw = bw, from = edges[1], to = edges[ns + 1], n = 512)
+  transit = data.frame(pt = gp, speed = vg, days = c(0, cumsum(dx / vg)[-length(gp)]))
+  list(cells = data.frame(pt = pt, stage = chain[sg], divisions = dv, clone = cl),
+       stageCounts = data.frame(stage = chain, observed = fl$trunk$cells,
+                                simulated = scnt / max(nsn, 1),
+                                row.names = NULL),
+       density = data.frame(pt = kdS$x, simulated = kdS$y / sum(kdS$y), observed = kdO$y / sum(kdO$y)),
+       profile = data.frame(pt = gp, cells = hist / max(nsn, 1)),   # time-averaged, unsmoothed
+       exits = exits, k = if (length(eD)) mean(eD) else NA_real_,
+       divisions = if (length(eD)) eD else numeric(0),
+       clones = if (length(eC)) sort(table(eC), decreasing = TRUE) else table(integer(0)),
+       transit = transit,
+       params = list(input = input, record = record, burn = burn, dt = dt, cv = cv, death = death,
+                     speed = speed, exitAt = exitAt, blockAt = blockAt, blockLeak = blockLeak, blockDiv = blockDiv,
+                     blockDeath = blockDeath, nclone = nclone, snap = snap, snapshots = nsn,
+                     blown = blown, bw = bw, edges = edges, lambda = lambda, days = dayStage, seed = seed))
 }
 
 #---------------------------------------------------------------------------------------------------------
