@@ -30,6 +30,8 @@
 #
 library(Rcpp)
 library(Matrix)
+library(Seurat)      # every function here takes a Seurat object; ggplot2, igraph,
+                     # irlba, RANN and scales are only ever called with ::
 
 #  where this file lives, so it can be sourced from any working directory:
 #  source() keeps the path it was given in 'ofile' somewhere up the call stack
