@@ -485,6 +485,67 @@ harmonicFill <- function(W, pinned, values) {
   values
 }
 
+# the ADT assay's data matrix, or NULL when there is none; the assay is named 'adt'
+# in the BM5 and BM6 objects and 'ADT' in BM4
+springAdt <- function(obj) {
+  a = intersect(c('adt', 'ADT'), Assays(obj))
+  if (length(a)) LayerData(obj[[a[1]]], 'data') else NULL
+}
+
+# the cells pseudotime is measured from: the top `q` of rootScore among cells carrying
+# `labelValue` in the `labels` column. BM5 has Azimuth labels ('predicted.celltype.l2',
+# 'HSC'); BM4 and BM6 have only CellType from cellTypeScoring, where the same cells are
+# labelled 'Stem'
+springRootCells <- function(obj, labels = 'predicted.celltype.l2', rootScore = 'Stem.Score',
+                            labelValue = 'HSC', q = 0.95) {
+  if (!labels %in% colnames(obj@meta.data)) stop("springRootCells: no '", labels, "' column")
+  if (!rootScore %in% colnames(obj@meta.data)) stop("springRootCells: no '", rootScore, "' column")
+  i = which(as.character(obj[[labels, drop = TRUE]]) == labelValue)
+  if (!length(i)) stop("springRootCells: no cells labelled '", labelValue, "' in ", labels)
+  sc = obj[[rootScore, drop = TRUE]]
+  i[sc[i] >= quantile(sc[i], q)]
+}
+
+# pseudotime: mean weighted graph distance from the root cells, over the edge set `edges`
+# (upper triangle, as springEdges returns it) with edge length the distance between the
+# two cells in `pc`; rescaled so that the 99th percentile is 1 and capped there.
+# Unreachable cells come back as 1 with a warning - splitting the graph is a real result,
+# not an error, and the caller can see it in the count
+springPtOn <- function(edges, pc, root) {
+  es = summary(edges)
+  g = igraph::graph_from_data_frame(
+    data.frame(es$i, es$j, weight = sqrt(rowSums((pc[es$i, ] - pc[es$j, ])^2))),
+    directed = FALSE, vertices = data.frame(1:nrow(pc)))
+  d = colMeans(igraph::distances(g, v = root, to = igraph::V(g), weights = igraph::E(g)$weight))
+  if (any(!is.finite(d))) warning('springPtOn: ', sum(!is.finite(d)), ' cells unreachable from the root')
+  unname(pmin(d / quantile(d[is.finite(d)], 0.99), 1))
+}
+
+# where each trunk stage ends: the median pseudotime at which its markers switch
+# (switchPoint over the trunk cells only). Returns the ends, and with perMarker = TRUE
+# also every marker's own switch point and its percentile of the trunk, which is what
+# shows whether a boundary rests on one gene. Nothing here forces the ends to increase -
+# a marker can overtake the boundary before it, and the caller decides what that means
+springTrunkEnds <- function(obj, pt, trunk, trunkMarkers = springTrunkMarkers, perMarker = FALSE) {
+  X = LayerData(obj, 'data')
+  A = springAdt(obj)
+  val = function(f) {
+    if (startsWith(f, 'adt:')) { p = sub('^adt:', '', f)
+      if (is.null(A) || !p %in% rownames(A)) NA else A[p, trunk] }
+    else if (f %in% rownames(X)) X[f, trunk] else NA
+  }
+  sw = function(f, dir) { v = val(f); if (all(is.na(v))) NA else switchPoint(v, pt[trunk], dir) }
+  ms = head(trunkMarkers, -1)
+  ends = sapply(ms, function(mk) median(sapply(names(mk), function(f) sw(f, mk[[f]])), na.rm = TRUE))
+  if (!perMarker) return(ends)
+  tab = do.call(rbind, lapply(names(ms), function(s) do.call(rbind, lapply(names(ms[[s]]), function(f) {
+    x = sw(f, ms[[s]][[f]])
+    data.frame(boundary = s, marker = f, dir = ms[[s]][[f]], switch = x,
+               pct = 100 * mean(pt[trunk] <= x))
+  }))))
+  list(ends = ends, markers = tab)
+}
+
 # pseudotime where the running mean of v (cells in pseudotime order) first crosses its
 # midpoint and stays across for `hold` cells
 switchPoint <- function(v, pt, dir, win = 201, hold = 150) {
@@ -508,20 +569,13 @@ springStages <- function(ref, labels = 'predicted.celltype.l2', rootScore = 'Ste
   # cycle-free PCA on the variable features
   #
   ref = ensureCycleAndStem(ref)
-  X = LayerData(ref, 'data')
   pc = cycleFreePCA(ref, dims)
   #
   # pseudotime
   #
-  es = summary(e)
-  g = igraph::graph_from_data_frame(data.frame(es$i, es$j, weight = sqrt(rowSums((pc[es$i, ] - pc[es$j, ])^2))),
-                                    directed = FALSE, vertices = data.frame(1:n))
   hsc = which(lab == 'HSC')
-  if (!rootScore %in% colnames(ref@meta.data)) stop("springStages: no '", rootScore, "' column")
-  sc = ref[[rootScore, drop = TRUE]]
-  root = hsc[sc[hsc] >= quantile(sc[hsc], 0.95)]
-  pt = colMeans(igraph::distances(g, v = root, to = igraph::V(g), weights = igraph::E(g)$weight))
-  pt = unname(pmin(pt / quantile(pt, 0.99), 1))
+  root = springRootCells(ref, labels, rootScore)
+  pt = springPtOn(e, pc, root)
   #
   # fates, branch, priming
   #
@@ -543,15 +597,7 @@ springStages <- function(ref, labels = 'predicted.celltype.l2', rootScore = 'Ste
   # trunk stages from marker switch points
   #
   tr = branch == 'Trunk'
-  A = if ('adt' %in% Assays(ref)) LayerData(ref[['adt']], 'data') else NULL
-  ends = sapply(head(trunkMarkers, -1), function(mk) {
-    sw = sapply(names(mk), function(f) {
-      v = if (startsWith(f, 'adt:')) { p = sub('^adt:', '', f); if (is.null(A) || !p %in% rownames(A)) NA else A[p, tr] }
-          else if (f %in% rownames(X)) X[f, tr] else NA
-      if (all(is.na(v))) NA else switchPoint(v, pt[tr], mk[[f]])
-    })
-    median(sw, na.rm = TRUE)
-  })
+  ends = springTrunkEnds(ref, pt, tr, trunkMarkers)
   if (any(is.na(ends)) || is.unsorted(ends)) stop('springStages: trunk marker switch points missing or out of order: ',
                                                   paste(names(ends), round(ends, 3), collapse = ', '))
   stage = rep(NA_character_, n)
@@ -588,15 +634,35 @@ springStages <- function(ref, labels = 'predicted.celltype.l2', rootScore = 'Ste
 
 # PCA on the variable features without cell-cycle genes (cc.genes.updated.2019 and genes
 # correlated |r| > 0.3 with S.Score + G2M.Score); cells x dims
-cycleFreePCA <- function(obj, dims = 30) {
+#
+#   cells       a subset of cells to work within, variable features found again on them
+#               alone (the whole object's features describe the trunk, not what varies
+#               inside one stage)
+#   drop        regex of further features to leave out, e.g. '^(RP[LS]|MT-)' - the
+#               ribosomal and mitochondrial genes that otherwise lead PC1 whenever the
+#               groups compared differ in total counts
+#   regress     meta.data columns for ScaleData to regress out, e.g. 'nCount_RNA'
+#   keepScaled  attach the scaled matrix the PCA was actually run on as attr 'scaled',
+#               with its features as attr 'features'. Variance shares and loadings have
+#               to be computed against this matrix, not against the object's own
+#               scale.data layer, which holds every gene that was ever scaled
+cycleFreePCA <- function(obj, dims = 30, cells = NULL, drop = NULL, regress = NULL,
+                         keepScaled = FALSE) {
+  if (!is.null(cells)) {
+    obj = FindVariableFeatures(suppressWarnings(subset(obj, cells = cells)), verbose = FALSE)
+  }
   X = LayerData(obj, 'data')
   vf = VariableFeatures(obj)
   ccs = obj$S.Score + obj$G2M.Score
   r = apply(as.matrix(X[vf, ]), 1, function(v) suppressWarnings(cor(v, ccs)))
   keep = setdiff(vf, c(unlist(cc.genes.updated.2019), names(which(abs(r) > 0.3))))
-  sdata = ScaleData(obj, features = keep, verbose = FALSE)
-  pc = irlba::prcomp_irlba(t(LayerData(sdata, 'scale.data')[keep, ]), n = dims, center = FALSE)$x
+  if (!is.null(drop)) keep = keep[!grepl(drop, keep)]
+  sdata = ScaleData(obj, features = keep, vars.to.regress = regress, verbose = FALSE)
+  Z = as.matrix(LayerData(sdata, 'scale.data')[keep, ])
+  Z = Z[apply(Z, 1, var) > 0, , drop = FALSE]
+  pc = irlba::prcomp_irlba(t(Z), n = dims, center = FALSE)$x
   rownames(pc) = colnames(obj)
+  if (keepScaled) { attr(pc, 'scaled') = Z; attr(pc, 'features') = rownames(Z) }
   pc
 }
 
