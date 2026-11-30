@@ -28,29 +28,9 @@
 #
 #  Mark Enstrom
 #
-library(Rcpp)
-library(Matrix)
-library(Seurat)      # every function here takes a Seurat object; ggplot2, igraph,
-                     # irlba, RANN and scales are only ever called with ::
-
-#  where this file lives, so it can be sourced from any working directory:
-#  source() keeps the path it was given in 'ofile' somewhere up the call stack
-#  (loadSpring calls source() inside a function, so the frames are scanned, not
-#  just the caller's), and Rscript puts it in --file=
-SPRING_HOME = local({
-  f = NULL
-  for (i in seq_len(sys.nframe())) {
-    o = get0('ofile', envir = sys.frame(i), inherits = FALSE)
-    if (is.character(o) && length(o) == 1L) { f = o; break }
-  }
-  if (is.null(f)) {
-    a = grep('^--file=', commandArgs(FALSE), value = TRUE)
-    if (length(a)) f = sub('^--file=', '', a[1])
-  }
-  if (is.null(f)) getwd() else dirname(normalizePath(f))
-})
-sourceCpp(file.path(SPRING_HOME, '..', 'c_for_R', 'spring_sparse.cpp'))
-source(file.path(SPRING_HOME, 'celltype.R'))   # module scores; Stem.Score roots springStages
+#  Package springPlot: dependencies are declared in DESCRIPTION / NAMESPACE (Seurat is
+#  attached with the package), springLayout comes from src/spring_sparse.cpp and the
+#  module scores (Stem.Score roots springStages) from celltype.R.
 
 #---------------------------------------------------------------------------------------------------------
 # springEdges

@@ -1,0 +1,6 @@
+useDynLib(springPlot, .registration = TRUE)
+importFrom(Rcpp, evalCpp)
+import(Matrix)
+import(SeuratObject)
+import(Seurat)
+exportPattern("^[[:alpha:]]+")
