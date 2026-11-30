@@ -1,7 +1,7 @@
 Package: springPlot
 Type: Package
 Title: Spring Force-Directed Layouts for Seurat Objects
-Version: 0.1.0
+Version: 0.2.0
 Authors@R: person("Mark", "Enstrom", role = c("aut", "cre"), email = "mrenstrom@fredhutch.org")
 Description: Force-directed ('spring') layouts of single-cell data as a Seurat dimensional
     reduction, built from the SNN graph. Includes template and reference layouts for CD34+

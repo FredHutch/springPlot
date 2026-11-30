@@ -16,6 +16,10 @@
 #      a small hold; poorly mapped cells (e.g. AML blasts) are left to their own graph.
 #      Stored in reference units, so every dataset shares the reference axes.
 #  runSpring(obj) continues any of these layouts.
+#  springCycleFree(obj) : rebuild the 'pca' reduction and SNN graph from cycle-free genes
+#      (optionally regressing CC.Difference), so the layout, the mapping to a reference
+#      and the pseudotime graph are not organised by cell-cycle phase. Run before
+#      springReference / springPlotRef.
 #  springStages(ref), springAssignStages(obj, ref), springStageTable(list(...)) :
 #      maturation stages (LT_HSC, trunk stages, branch stages) on the reference and
 #      counts of cells per stage for datasets mapped to it.
@@ -540,7 +544,7 @@ switchPoint <- function(v, pt, dir, win = 201, hold = 150) {
 }
 
 springStages <- function(ref, labels = 'predicted.celltype.l2', rootScore = 'Stem.Score', lineages = springLineages,
-                         trunkMarkers = springTrunkMarkers, dims = 30) {
+                         trunkMarkers = springTrunkMarkers, dims = 30, regress = ref@misc$springCycleFree$regress) {
   lab = as.character(ref[[labels, drop = TRUE]])
   n = ncol(ref)
   e = ref[['spring']]@misc$edges
@@ -549,7 +553,7 @@ springStages <- function(ref, labels = 'predicted.celltype.l2', rootScore = 'Ste
   # cycle-free PCA on the variable features
   #
   ref = ensureCycleAndStem(ref)
-  pc = cycleFreePCA(ref, dims)
+  pc = cycleFreePCA(ref, dims, regress = regress)
   #
   # pseudotime
   #
@@ -653,6 +657,36 @@ ensureCycleAndStem <- function(obj) {
                            g2m.features = cc.genes.updated.2019$g2m.genes)
   }
   if (!'Stem.Score' %in% colnames(obj@meta.data)) obj = cellTypeScoring(obj, cellTypeModulesCD34)
+  obj
+}
+
+#---------------------------------------------------------------------------------------------------------
+# springCycleFree
+#
+#   Replace the object's 'pca' reduction and SNN graph with ones built from cycle-free
+#   genes: the variable features less the cell-cycle genes and the genes correlated with
+#   the cycle scores (|r| > 0.3), as in cycleFreePCA. The spring layout (springEdges),
+#   the mapping of a query to a reference (springMapToReference, through 'pca' and its
+#   loadings) and the pseudotime graph (springStages) all read these, so a reference and
+#   its queries built after this are not organised by cell-cycle phase. The original
+#   reduction is kept as 'pca.orig'.
+#
+#   regress  meta.data columns for ScaleData to regress out of the cycle-free genes as
+#            well, e.g. 'CC.Difference' (S.Score - G2M.Score, made here if missing):
+#            removes the S vs G2M difference but keeps cycling vs non-cycling. Stored
+#            in misc$springCycleFree, where springStages picks it up for its distances.
+#   k        neighbours for FindNeighbors
+#---------------------------------------------------------------------------------------------------------
+springCycleFree <- function(obj, dims = 30, regress = NULL, k = 20) {
+  obj = ensureCycleAndStem(obj)
+  if ('CC.Difference' %in% regress) obj$CC.Difference = obj$S.Score - obj$G2M.Score
+  f = attr(cycleFreePCA(obj, dims, regress = regress, keepScaled = TRUE), 'features')
+  if ('pca' %in% Reductions(obj)) obj[['pca.orig']] = obj[['pca']]
+  VariableFeatures(obj) = f      # FindTransferAnchors matches features to the loadings
+  obj = ScaleData(obj, features = f, vars.to.regress = regress, verbose = FALSE)
+  obj = RunPCA(obj, features = f, npcs = dims, verbose = FALSE)
+  obj = FindNeighbors(obj, reduction = 'pca', dims = 1:dims, k.param = k, verbose = FALSE)
+  obj@misc$springCycleFree = list(features = f, regress = regress, dims = dims, k = k)
   obj
 }
 
