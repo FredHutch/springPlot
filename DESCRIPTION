@@ -2,12 +2,12 @@ Package: springPlot
 Type: Package
 Title: Spring Force-Directed Layouts for Seurat Objects
 Version: 0.1.0
-Authors@R: person("Mark", "Enstrom", role = c("aut", "cre"), email = "markrenstrom@gmail.com")
+Authors@R: person("Mark", "Enstrom", role = c("aut", "cre"), email = "mrenstrom@fredhutch.org")
 Description: Force-directed ('spring') layouts of single-cell data as a Seurat dimensional
     reduction, built from the SNN graph. Includes template and reference layouts for CD34+
     datasets, maturation stages along the reference, steady-state cell flow through the
     trunk stages, a forward cell simulation, and cell type module scores.
-License: file LICENSE
+License: MIT + file LICENSE
 Encoding: UTF-8
 Depends: R (>= 4.1), Seurat
 Imports: Rcpp, Matrix, SeuratObject, ggplot2, igraph, irlba, RANN, scales
